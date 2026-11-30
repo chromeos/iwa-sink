@@ -11,17 +11,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
     - name: Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         fetch-depth: 0
     - name: Setup PNPM
-      uses: pnpm/action-setup@v3
+      uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
       with:
         version: 8
     - name: Setup Node
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
       with:
         node-version: 20
         cache: 'pnpm'
@@ -34,12 +35,12 @@ jobs:
     #     git config user.email "samrichard@google.com"
     - name: Tag
       id: tag_version
-      uses: mathieudutour/github-tag-action@v6.2
+      uses: mathieudutour/github-tag-action@a22cf08638b34d5badda920f9daf6e72c477b07b # v6.2
       with:
         github_token: ${{ secrets.GITHUB_TOKEN }}
         default_bump: minor
     - name: Get all tags
-      uses: octokit/request-action@v2.x
+      uses: octokit/request-action@dad4362715b7fb2ddedf9772c8670824af564f0d # v2.4.0
       id: get_latest_release
       with:
         route: GET /repos/${{ github.repository }}/git/matching-refs/tags
@@ -52,10 +53,71 @@ jobs:
         KEY_PASSPHRASE: ${{ secrets.KEY_PASSPHRASE }}
         VERSION: ${{ steps.tag_version.outputs.new_tag }}
         TAGS: ${{ steps.get_latest_release.outputs.data }}
-    - name: Create release
-      uses: ncipollo/release-action@v1
+    - name: Authenticate to Google Cloud
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
       with:
-        tag: ${{ steps.tag_version.outputs.new_tag }}
-        name: Release ${{ steps.tag_version.outputs.new_tag }}
-        body: ${{ steps.tag_version.outputs.changelog }}
-        artifacts: './dist/iwa-sink.swbn,./update.json,./extension/IwaKitchenSinkExtension.crx,./extension/extension_manifest.xml'
+        workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+    - name: Set up Cloud SDK
+      uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+
+    - name: Clean up prior staged artifacts in OSS Exit Gate repository
+      run: |
+        set -euo pipefail
+        EXISTING_PKGS="$(gcloud artifacts packages list \
+          --project=oss-exit-gate-prod \
+          --location=us \
+          --repository=iwa-sink--githubreleases \
+          --format='value(name)' 2>/dev/null || true)"
+        for pkg in ${EXISTING_PKGS}; do
+          gcloud artifacts packages delete "${pkg}" \
+            --project=oss-exit-gate-prod \
+            --location=us \
+            --repository=iwa-sink--githubreleases \
+            --quiet || true
+        done
+
+    - name: Stage release artifacts and trigger OSS Exit Gate
+      env:
+        RELEASE_TAG: ${{ steps.tag_version.outputs.new_tag }}
+        RELEASE_NAME: Release ${{ steps.tag_version.outputs.new_tag }}
+        IS_LATEST: true
+        IS_DRAFT: false
+        IS_PRERELEASE: false
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        STAGE_DIR="$(mktemp -d "${RUNNER_TEMP}/exit-gate-stage.XXXXXX")"
+        trap 'rm -rf "${STAGE_DIR}"' EXIT
+        cp ./dist/iwa-sink.swbn ./update.json ./extension/IwaKitchenSinkExtension.crx ./extension/extension_manifest.xml "${STAGE_DIR}/"
+        PKG_VERSION="$(printf '%s' "${RELEASE_TAG#v}" | tr '[:upper:]/+' '[:lower:]--' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9._-]/-/g; s/[^a-z0-9]*$//')"
+        PKG_VERSION="${PKG_VERSION:-0.0.0}"
+        gcloud artifacts generic upload \
+          --project=oss-exit-gate-prod \
+          --repository=iwa-sink--githubreleases \
+          --location=us \
+          --package=iwa-sink \
+          --version="${PKG_VERSION}" \
+          --source-directory="${STAGE_DIR}"
+        python3 - <<'PY' > manifest.json
+        import json, os
+        is_draft = os.environ['IS_DRAFT'].lower() == 'true'
+        is_pre = os.environ['IS_PRERELEASE'].lower() == 'true'
+        is_latest = False if (is_draft or is_pre) else (os.environ['IS_LATEST'].lower() == 'true')
+        manifest = {
+            'publish_all': True,
+            'registry_config': {
+                'github_releases': {
+                    'name': os.environ['RELEASE_NAME'],
+                    'tag': os.environ['RELEASE_TAG'],
+                    'is_latest': is_latest,
+                    'is_draft': is_draft,
+                    'is_prerelease': is_pre,
+                }
+            }
+        }
+        print(json.dumps(manifest, indent=2))
+        PY
+        gcloud storage cp manifest.json \
+          "gs://oss-exit-gate-prod-projects-bucket/iwa-sink/githubreleases/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
